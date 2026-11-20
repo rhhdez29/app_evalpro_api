@@ -57,4 +57,11 @@ sistema_fcc_api/migrations
 # Upload data
 /uploadData
 .DS_Store
-media/kardex_pdfs/keyboard-shortcuts-linux-1_uQG57a8.pdf
+media/kardex_pdfs/keyboard-shortcuts-linux-1_uQG57a8.pdfirtua
+
+#Enviroment
+venv/
+.venv/
+__pycache__/
+*.pyc
+.env

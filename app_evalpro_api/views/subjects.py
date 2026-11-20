@@ -11,6 +11,7 @@ from rest_framework.decorators import action
 from django.utils import timezone
 
 from app_evalpro_api.pagination import Pagination10, Pagination6, Pagination4, Pagination3
+from .permissions import is_admin_user
 
 class SubjectViewSet(viewsets.ModelViewSet):
 
@@ -45,7 +46,7 @@ class SubjectViewSet(viewsets.ModelViewSet):
         if not user or not user.is_authenticated:
             return None
             
-        if user.groups.filter(name='administrador').exists():
+        if is_admin_user(user):
             return Pagination10
         if hasattr(user, 'teacher_profile'):
             return Pagination6
@@ -61,7 +62,7 @@ class SubjectViewSet(viewsets.ModelViewSet):
             return Subject.objects.none()
 
         # Si es administrador
-        if user.groups.filter(name='administrador').exists():
+        if is_admin_user(user):
             # Si pide "solo las mías" (vista Mis Materias del maestro), filtrar por created_by
             if self.request.query_params.get('mine') == 'true':
                 return Subject.objects.filter(created_by=user)
@@ -93,7 +94,7 @@ class SubjectViewSet(viewsets.ModelViewSet):
     def check_object_permissions(self, request, obj):
         super().check_object_permissions(request, obj)
         user = request.user
-        is_admin = user.groups.filter(name='administrador').exists()
+        is_admin = is_admin_user(user)
         is_owner = obj.created_by == user
 
         # PUT/PATCH: Estrictamente permitido solo si es el profesor titular (dueño)
@@ -123,7 +124,7 @@ class SubjectViewSet(viewsets.ModelViewSet):
         user = request.user
 
         # Materias del usuario (admin solo ve las suyas)
-        if user.groups.filter(name='administrador').exists():
+        if is_admin_user(user):
             subjects_qs = Subject.objects.filter(created_by=user)
         else:
             subjects_qs = Subject.objects.filter(created_by=user)
@@ -153,7 +154,7 @@ class SubjectViewSet(viewsets.ModelViewSet):
         
         # 2. Seguridad: Solo el creador de la materia o un admin pueden agregar alumnos
         is_creator = subject.created_by == user
-        is_admin = user.groups.filter(name='administrador').exists()
+        is_admin = is_admin_user(user)
         
         if not (is_creator or is_admin):
             return Response(
@@ -205,7 +206,7 @@ class SubjectViewSet(viewsets.ModelViewSet):
         
         # Seguridad: Solo el creador de la materia o un admin pueden eliminar alumnos
         is_creator = subject.created_by == user
-        is_admin = user.groups.filter(name='administrador').exists()
+        is_admin = is_admin_user(user)
         
         if not (is_creator or is_admin):
             return Response(

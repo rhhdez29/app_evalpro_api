@@ -9,6 +9,7 @@ from app_evalpro_api.models import Student, SubjectEnrollment, Exam, ExamAttempt
 from django.shortcuts import get_object_or_404
 from django.db import transaction
 from app_evalpro_api.pagination import Pagination4
+from .permissions import is_admin_user
 
 
 class ExamViewSet(viewsets.ModelViewSet):
@@ -20,7 +21,7 @@ class ExamViewSet(viewsets.ModelViewSet):
         queryset = Exam.objects.none() 
 
         # Si es administrador vera todos los examenes
-        if user.groups.filter(name='administrador').exists():
+        if is_admin_user(user):
             queryset = Exam.objects.all()
         else:
             queryset = Exam.objects.filter(created_by=user)
@@ -271,7 +272,10 @@ class ExamViewSet(viewsets.ModelViewSet):
         # 1. Verificar si se solicita ver los resultados de un alumno específico (Profesor/Admin)
         student_id_param = request.query_params.get('student_id')
         if student_id_param:
-            is_teacher_or_admin = request.user.groups.filter(name__in=['maestro', 'administrador']).exists()
+            is_teacher_or_admin = (
+                request.user.groups.filter(name='maestro').exists()
+                or is_admin_user(request.user)
+            )
             if not is_teacher_or_admin:
                 return Response(
                     {"error": "No tienes permiso para ver resultados de otros alumnos."}, 
@@ -316,7 +320,7 @@ class ExamViewSet(viewsets.ModelViewSet):
         exam = get_object_or_404(Exam, pk=pk)
         
         # Seguridad: Solo maestros o administradores
-        if not (request.user.groups.filter(name='maestro').exists() or request.user.groups.filter(name='administrador').exists()):
+        if not (request.user.groups.filter(name='maestro').exists() or is_admin_user(request.user)):
             return Response(
                 {"error": "No tienes permiso para eliminar intentos de examen."}, 
                 status=status.HTTP_403_FORBIDDEN
@@ -359,7 +363,7 @@ class ExamViewSet(viewsets.ModelViewSet):
         exam = get_object_or_404(Exam, pk=pk)
         
         # Seguridad
-        if not (request.user.groups.filter(name='maestro').exists() or request.user.groups.filter(name='administrador').exists()):
+        if not (request.user.groups.filter(name='maestro').exists() or is_admin_user(request.user)):
             return Response(
                 {"error": "No tienes permiso para ver resultados de exámenes."}, 
                 status=status.HTTP_403_FORBIDDEN
@@ -447,7 +451,7 @@ class QuestionViewSet(viewsets.ModelViewSet):
         queryset = Question.objects.none()
 
         # 1. PERMISOS BASE
-        if user.groups.filter(name='administrador').exists():
+        if is_admin_user(user):
             queryset = Question.objects.all()
         else:
             # De la Pregunta, ve al Examen (exam__), luego a la Materia (subject__), 
@@ -483,7 +487,7 @@ class AnswerOptionViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         user = self.request.user
-        if user.groups.filter(name='administrador').exists():
+        if is_admin_user(user):
             return AnswerOption.objects.all()
         
         return AnswerOption.objects.filter(question__exam__subject__created_by=user)
@@ -498,7 +502,10 @@ class StudentAnswerViewSet(viewsets.ViewSet):
         from django.db import transaction
         
         # Validar permisos
-        is_teacher_or_admin = request.user.groups.filter(name__in=['maestro', 'administrador']).exists()
+        is_teacher_or_admin = (
+            request.user.groups.filter(name='maestro').exists()
+            or is_admin_user(request.user)
+        )
         if not is_teacher_or_admin:
             return Response(
                 {"error": "Solo maestros y administradores pueden calificar respuestas."}, 

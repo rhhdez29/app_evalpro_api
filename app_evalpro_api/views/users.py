@@ -1,20 +1,24 @@
-from rest_framework import viewsets
-from rest_framework.permissions import IsAdminUser
-from app_evalpro_api.serializers import UserListSerializer
 from django.contrib.auth import get_user_model
+from rest_framework import mixins, status, viewsets
+from rest_framework.authtoken.models import Token
 from rest_framework.decorators import action
 from rest_framework.response import Response
+
 from app_evalpro_api.models import Teacher
-from app_evalpro_api.serializers import PendingTeacherSerializer
-from rest_framework import status
-from .permissions import IsRoleAdmin
 from app_evalpro_api.pagination import Pagination10
+from app_evalpro_api.serializers import PendingTeacherSerializer, UserListSerializer
+from .permissions import IsRoleAdmin
 
 User = get_user_model()
 
-# Usamos ReadOnlyModelViewSet porque esta vista solo es para LISTAR y VER DETALLE.
-# La creación de usuarios usualmente va en otro endpoint de registro.
-class UserListViewSet(viewsets.ModelViewSet):
+
+# Solo se permiten operaciones explícitas de lectura, eliminación controlada y acciones administrativas
+class UserListViewSet(
+    mixins.ListModelMixin,
+    mixins.RetrieveModelMixin,
+    mixins.DestroyModelMixin,
+    viewsets.GenericViewSet,
+):
 
     pagination_class = Pagination10
 
@@ -40,7 +44,15 @@ class UserListViewSet(viewsets.ModelViewSet):
                 {"error": "No puedes eliminarte a ti mismo"},
                 status=status.HTTP_400_BAD_REQUEST
             )
-        
+
+        #Validación: Solo un superusuario puede eliminar a otro superusuario
+        if user.is_superuser and not request.user.is_superuser:
+            return Response(
+                {"error": "No tienes permisos para eliminar a un superusuario."},
+                status=status.HTTP_403_FORBIDDEN
+            )
+
+        Token.objects.filter(user=user).delete()
         user.delete()
         return Response(status=status.HTTP_204_NO_CONTENT)
 
@@ -75,9 +87,20 @@ class UserListViewSet(viewsets.ModelViewSet):
                 {"error": "No puedes desactivarte a ti mismo"},
                 status=status.HTTP_400_BAD_REQUEST
             )
+
+        #Validación: Solo un superusuario puede desactivar/alterar a un superusuario
+        if user.is_superuser and not request.user.is_superuser:
+            return Response(
+                {"error": "No tienes permisos para modificar el estado de un superusuario."},
+                status=status.HTTP_403_FORBIDDEN
+            )
         
         user.is_active = not user.is_active
-        user.save()
+        user.save(update_fields=['is_active'])
+
+        # Si el usuario quedó desactivado, revocar inmediatamente sus tokens activos
+        if not user.is_active:
+            Token.objects.filter(user=user).delete()
         
         return Response(
             {"message": "Usuario actualizado correctamente"},

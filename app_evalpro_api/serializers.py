@@ -335,6 +335,7 @@ class ExamListSerializer(serializers.ModelSerializer):
 class UserListSerializer(serializers.ModelSerializer):
 
     complete_name = serializers.SerializerMethodField()
+    email = serializers.EmailField(read_only=True)
     status = serializers.BooleanField(source='is_active', read_only=True)
     role = serializers.SerializerMethodField()
 
@@ -347,6 +348,7 @@ class UserListSerializer(serializers.ModelSerializer):
             'role',
             'status'
         ]
+        read_only_fields = ('id', 'complete_name', 'email', 'role', 'status')
 
     def get_complete_name(self, obj):
         return f"{obj.first_name} {obj.last_name}"
