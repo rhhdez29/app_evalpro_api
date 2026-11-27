@@ -2,9 +2,12 @@ import random
 from datetime import timedelta
 
 from django.conf import settings
-from django.contrib.auth import authenticate
+from django.contrib.auth import authenticate, update_session_auth_hash
 from django.contrib.auth.models import User
+from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.mail import send_mail
+from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 from rest_framework import generics, permissions, serializers, status
@@ -12,6 +15,8 @@ from rest_framework.exceptions import AuthenticationFailed
 from rest_framework.authtoken.models import Token
 from rest_framework.authtoken.views import ObtainAuthToken
 from rest_framework.response import Response
+from rest_framework.throttling import ScopedRateThrottle
+from rest_framework.views import APIView
 
 from app_evalpro_api.models import Administrator, EmailVerification, Exam, Student, Teacher
 
@@ -272,4 +277,156 @@ class ResendOtpView(generics.GenericAPIView):
         return Response(
             {"message": "Código de verificación reenviado exitosamente."},
             status=status.HTTP_200_OK
+        )
+
+
+class ChangePasswordSerializer(serializers.Serializer):
+    current_password = serializers.CharField(
+        write_only=True,
+        trim_whitespace=False,
+        required=True,
+        allow_blank=False,
+        style={'input_type': 'password'},
+        error_messages={
+            'required': 'Debes ingresar tu contraseña actual.',
+            'blank': 'Debes ingresar tu contraseña actual.',
+            'null': 'Debes ingresar tu contraseña actual.',
+        },
+    )
+    new_password = serializers.CharField(
+        write_only=True,
+        trim_whitespace=False,
+        required=True,
+        allow_blank=False,
+        style={'input_type': 'password'},
+        error_messages={
+            'required': 'Debes ingresar una nueva contraseña.',
+            'blank': 'Debes ingresar una nueva contraseña.',
+            'null': 'Debes ingresar una nueva contraseña.',
+        },
+    )
+    confirm_password = serializers.CharField(
+        write_only=True,
+        trim_whitespace=False,
+        required=True,
+        allow_blank=False,
+        style={'input_type': 'password'},
+        error_messages={
+            'required': 'Debes confirmar la nueva contraseña.',
+            'blank': 'Debes confirmar la nueva contraseña.',
+            'null': 'Debes confirmar la nueva contraseña.',
+        },
+    )
+
+    def validate(self, attrs):
+        request = self.context.get('request')
+        user = request.user if request is not None else self.context.get('user')
+
+        current_password = attrs.get('current_password')
+        new_password = attrs.get('new_password')
+        confirm_password = attrs.get('confirm_password')
+
+        errors = {}
+
+        current_is_valid = bool(user and user.check_password(current_password))
+        if not current_is_valid:
+            errors.setdefault('current_password', []).append(
+                'La contraseña actual es incorrecta.'
+            )
+
+        if new_password != confirm_password:
+            errors.setdefault('confirm_password', []).append(
+                'Las contraseñas no coinciden.'
+            )
+
+        if current_is_valid and new_password == current_password:
+            errors.setdefault('new_password', []).append(
+                'La nueva contraseña no puede ser igual a la contraseña actual.'
+            )
+
+        try:
+            validate_password(new_password, user=user)
+        except DjangoValidationError as exc:
+            errors.setdefault('new_password', []).extend(exc.messages)
+
+        if errors:
+            raise serializers.ValidationError(errors)
+
+        return attrs
+
+
+class ChangePasswordView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = 'change_password'
+
+    def post(self, request, *args, **kwargs):
+        # Opera exclusivamente sobre el usuario autenticado (cero IDOR)
+        user = request.user
+
+        if not user.is_active:
+            return Response(
+                {"error": "Esta cuenta ha sido suspendida por un administrador."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        if not user.is_email_verified:
+            return Response(
+                {"error": "Tu correo electrónico aún no ha sido verificado."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        serializer = ChangePasswordSerializer(
+            data=request.data,
+            context={'request': request},
+        )
+        if not serializer.is_valid():
+            formatted_errors = {}
+            for field, msgs in serializer.errors.items():
+                if isinstance(msgs, list):
+                    formatted_errors[field] = [str(m) for m in msgs]
+                else:
+                    formatted_errors[field] = [str(msgs)]
+
+            first_error = "Error de validación en los datos proporcionados."
+            priority_fields = (
+                'current_password',
+                'new_password',
+                'confirm_password',
+                'non_field_errors',
+            )
+            ordered_keys = list(priority_fields) + [
+                k for k in formatted_errors.keys() if k not in priority_fields
+            ]
+            for key in ordered_keys:
+                if key in formatted_errors and formatted_errors[key]:
+                    first_error = formatted_errors[key][0]
+                    break
+
+            return Response(
+                {
+                    "error": first_error,
+                    "errors": formatted_errors,
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        new_password = serializer.validated_data['new_password']
+
+        with transaction.atomic():
+            user.set_password(new_password)
+            user.save(update_fields=['password'])
+
+            Token.objects.filter(user=user).delete()
+            new_token = Token.objects.create(user=user)
+
+        if getattr(request, 'session', None) is not None:
+            update_session_auth_hash(request, user)
+
+        return Response(
+            {
+                "message": "Contraseña actualizada exitosamente.",
+                "token": new_token.key,
+            },
+            status=status.HTTP_200_OK,
         )

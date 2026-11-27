@@ -11,7 +11,7 @@ from .views.students import StudentsView
 from .views.subjects import SubjectViewSet
 from .views.exams import ExamViewSet, QuestionViewSet, AnswerOptionViewSet, StudentAnswerViewSet
 from .views.users import UserListViewSet
-from .views.auth import CustomAuthToken, Logout, VerifyEmailView, ResendOtpView
+from .views.auth import CustomAuthToken, Logout, VerifyEmailView, ResendOtpView, ChangePasswordView
 from .views.student_stats import StudentStatsView
 from .views.teacher_stats import TeacherPerformanceStatsView
 
@@ -57,11 +57,12 @@ urlpatterns = [
     
     path("logout/", Logout.as_view(), name="logout"),
     
-    # Verificación de email
+    # Verificación de email y cambio de contraseña
     path("api/auth/verify-email/", VerifyEmailView.as_view(), name="verify-email-api"),
     path("verify-email/", VerifyEmailView.as_view(), name="verify-email"),
     path("api/auth/resend-otp/", ResendOtpView.as_view(), name="resend-otp-api"),
     path("resend-otp/", ResendOtpView.as_view(), name="resend-otp"),
+    path("api/auth/change-password/", ChangePasswordView.as_view(), name="change-password-api"),
 
     # Estadísticas del alumno
     path("api/student/stats/", StudentStatsView.as_view(), name="student-stats-api"),
