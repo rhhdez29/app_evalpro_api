@@ -8,11 +8,18 @@ from app_evalpro_api.serializers import SubjectListSerializer, SubjectDetailSeri
 from rest_framework.response import Response
 from rest_framework.decorators import action
 
+from django.contrib.auth import get_user_model
+from django.core.exceptions import ValidationError
+from django.core.validators import validate_email
+from django.db import transaction
 from django.db.models import Q
+from django.db.models.functions import Lower
 from django.utils import timezone
 
 from app_evalpro_api.pagination import Pagination10, Pagination6, Pagination4, Pagination3
 from .permissions import is_admin_user
+
+MAX_BULK_ENROLL_EMAILS = 200
 
 class SubjectViewSet(viewsets.ModelViewSet):
 
@@ -463,6 +470,232 @@ class SubjectViewSet(viewsets.ModelViewSet):
                 "subject_name": subject.name,
                 "exams": exams_payload,
                 "students": students_payload,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+    @action(detail=True, methods=['post'])
+    def bulk_enroll_students(self, request, pk=None):
+        user = request.user
+        forbidden_response = Response(
+            {"error": "No tienes permiso para inscribir alumnos en esta materia."},
+            status=status.HTTP_403_FORBIDDEN,
+        )
+
+        # 1. Validar cuenta activa, correo verificado y rol autorizado (maestro aprobado/activo o admin)
+        teacher_profile = getattr(user, 'teacher_profile', None)
+        is_approved_teacher = bool(
+            teacher_profile and teacher_profile.status in ('approved', 'active')
+        )
+        if (
+            not user.is_active
+            or not user.is_email_verified
+            or not (is_approved_teacher or is_admin_user(user))
+        ):
+            return forbidden_response
+
+        # 2. Obtener materia y validar ownership estricto (anti-IDOR)
+        subject = self.get_object()
+        if subject.created_by_id != user.id:
+            return forbidden_response
+
+        # 3. Validar payload y límite anti-DoS
+        raw_emails = request.data.get('emails') if isinstance(request.data, dict) else None
+        if not isinstance(raw_emails, list) or len(raw_emails) == 0:
+            return Response(
+                {"error": "Debes enviar una lista no vacía en el campo 'emails'."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if len(raw_emails) > MAX_BULK_ENROLL_EMAILS:
+            return Response(
+                {"error": f"El máximo permitido por petición es de {MAX_BULK_ENROLL_EMAILS} correos."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # 4. Normalizar, deduplicar y validar formato preservando el orden
+        total_received = len(raw_emails)
+        duplicates_removed = 0
+        seen_emails = set()
+        ordered_entries = []
+        valid_emails = []
+
+        for raw_item in raw_emails:
+            if not isinstance(raw_item, str):
+                display_val = "" if raw_item is None else str(raw_item)[:254]
+                ordered_entries.append(
+                    ('invalid', display_val, "El formato del correo electrónico no es válido.")
+                )
+                continue
+
+            normalized = raw_item.strip().lower()
+            if not normalized:
+                ordered_entries.append(
+                    ('invalid', "", "El formato del correo electrónico no es válido.")
+                )
+                continue
+
+            if normalized in seen_emails:
+                duplicates_removed += 1
+                continue
+            seen_emails.add(normalized)
+
+            if len(normalized) > 254:
+                ordered_entries.append(
+                    ('invalid', normalized[:254], "El formato del correo electrónico no es válido.")
+                )
+                continue
+
+            try:
+                validate_email(normalized)
+            except ValidationError:
+                ordered_entries.append(
+                    ('invalid', normalized, "El formato del correo electrónico no es válido.")
+                )
+                continue
+
+            ordered_entries.append(('valid', normalized, None))
+            valid_emails.append(normalized)
+
+        # 5. Consultas en lote (cero N+1) para resolver usuarios y elegibilidad estricta
+        def _is_eligible_student(candidate_user):
+            return (
+                candidate_user.is_active
+                and getattr(candidate_user, 'student_profile', None) is not None
+                and any(g.name == 'alumno' for g in candidate_user.groups.all())
+            )
+
+        User = get_user_model()
+        users_by_email = {}
+        if valid_emails:
+            users_qs = (
+                User.objects.annotate(email_lower=Lower('email'))
+                .filter(email_lower__in=valid_emails)
+                .select_related('student_profile')
+                .prefetch_related('groups')
+            )
+            for candidate in users_qs:
+                key = (candidate.email_lower or candidate.email).strip().lower()
+                prev = users_by_email.get(key)
+                if prev is None or (
+                    not _is_eligible_student(prev) and _is_eligible_student(candidate)
+                ):
+                    users_by_email[key] = candidate
+
+        eligible_students_by_email = {}
+        for kind, email, _ in ordered_entries:
+            if kind != 'valid':
+                continue
+            candidate = users_by_email.get(email)
+            if candidate is not None and _is_eligible_student(candidate):
+                eligible_students_by_email[email] = candidate.student_profile
+
+        eligible_student_ids = [s.id for s in eligible_students_by_email.values()]
+        existing_student_ids = set()
+        if eligible_student_ids:
+            existing_student_ids = set(
+                SubjectEnrollment.objects.filter(
+                    subject=subject,
+                    student_id__in=eligible_student_ids,
+                ).values_list('student_id', flat=True)
+            )
+
+        # 6. Inserción atómica en lote únicamente para los alumnos elegibles nuevos
+        new_enrollments = []
+        seen_new_student_ids = set()
+        for student in eligible_students_by_email.values():
+            if student.id not in existing_student_ids and student.id not in seen_new_student_ids:
+                new_enrollments.append(SubjectEnrollment(subject=subject, student=student))
+                seen_new_student_ids.add(student.id)
+
+        if new_enrollments:
+            with transaction.atomic():
+                SubjectEnrollment.objects.bulk_create(new_enrollments, ignore_conflicts=True)
+
+        # 7. Armar reporte por correo en el orden deduplicado (sin PII extra)
+        counts = {
+            "enrolled": 0,
+            "already_enrolled": 0,
+            "not_found": 0,
+            "not_eligible": 0,
+            "invalid": 0,
+        }
+        results = []
+
+        for kind, email, invalid_reason in ordered_entries:
+            if kind == 'invalid':
+                counts["invalid"] += 1
+                results.append(
+                    {
+                        "email": email,
+                        "status": "invalid",
+                        "enrolled": False,
+                        "reason": invalid_reason,
+                    }
+                )
+                continue
+
+            candidate = users_by_email.get(email)
+            if candidate is None:
+                counts["not_found"] += 1
+                results.append(
+                    {
+                        "email": email,
+                        "status": "not_found",
+                        "enrolled": False,
+                        "reason": "No existe una cuenta registrada con este correo.",
+                    }
+                )
+                continue
+
+            student = eligible_students_by_email.get(email)
+            if student is None:
+                counts["not_eligible"] += 1
+                results.append(
+                    {
+                        "email": email,
+                        "status": "not_eligible",
+                        "enrolled": False,
+                        "reason": "El correo no corresponde a una cuenta activa con rol de alumno.",
+                    }
+                )
+                continue
+
+            if student.id in existing_student_ids:
+                counts["already_enrolled"] += 1
+                results.append(
+                    {
+                        "email": email,
+                        "status": "already_enrolled",
+                        "enrolled": False,
+                        "reason": "El alumno ya estaba inscrito en esta materia.",
+                    }
+                )
+            else:
+                counts["enrolled"] += 1
+                results.append(
+                    {
+                        "email": email,
+                        "status": "enrolled",
+                        "enrolled": True,
+                        "reason": "Alumno inscrito exitosamente en la materia.",
+                    }
+                )
+
+        return Response(
+            {
+                "subject_id": subject.id,
+                "summary": {
+                    "total_received": total_received,
+                    "total_processed": len(results),
+                    "duplicates_removed": duplicates_removed,
+                    "enrolled": counts["enrolled"],
+                    "already_enrolled": counts["already_enrolled"],
+                    "not_found": counts["not_found"],
+                    "not_eligible": counts["not_eligible"],
+                    "invalid": counts["invalid"],
+                },
+                "results": results,
             },
             status=status.HTTP_200_OK,
         )
