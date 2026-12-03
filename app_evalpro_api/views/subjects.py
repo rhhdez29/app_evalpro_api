@@ -8,6 +8,7 @@ from app_evalpro_api.serializers import SubjectListSerializer, SubjectDetailSeri
 from rest_framework.response import Response
 from rest_framework.decorators import action
 
+from django.db.models import Q
 from django.utils import timezone
 
 from app_evalpro_api.pagination import Pagination10, Pagination6, Pagination4, Pagination3
@@ -35,6 +36,8 @@ class SubjectViewSet(viewsets.ModelViewSet):
 
     def get_pagination_class(self):
         """Asigna la paginación de acuerdo a la acción o rol"""
+        if self.action == 'results_matrix':
+            return None
         if self.action == 'enrolled_students':
             return Pagination10
         if self.action == 'student_exams':
@@ -348,3 +351,118 @@ class SubjectViewSet(viewsets.ModelViewSet):
 
         serializer = StudentGradeSerializer(attempts, many=True)
         return Response(serializer.data, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=['get'])
+    def results_matrix(self, request, pk=None):
+        user = request.user
+        forbidden_response = Response(
+            {"error": "No tienes permiso para ver la matriz de resultados de esta materia."},
+            status=status.HTTP_403_FORBIDDEN,
+        )
+
+        # 1. Validar cuenta activa, correo verificado y rol autorizado (maestro aprobado/activo o admin)
+        teacher_profile = getattr(user, 'teacher_profile', None)
+        is_approved_teacher = bool(
+            teacher_profile and teacher_profile.status in ('approved', 'active')
+        )
+        if (
+            not user.is_active
+            or not user.is_email_verified
+            or not (is_approved_teacher or is_admin_user(user))
+        ):
+            return forbidden_response
+
+        # 2. Obtener materia y validar ownership estricto (anti-IDOR)
+        subject = self.get_object()
+        if subject.created_by_id != user.id:
+            return forbidden_response
+
+        now = timezone.now()
+
+        # 3. Exámenes publicados/activos o cerrados (excluyendo borradores y exámenes futuros)
+        exams = list(
+            Exam.objects.filter(subject=subject)
+            .exclude(status='draft')
+            .filter(
+                Q(status='closed')
+                | Q(status__in=['published', 'scheduled'], start_date__lte=now)
+            )
+            .only('id', 'title', 'start_date', 'end_date', 'total_score', 'status')
+            .order_by('start_date', 'id')
+        )
+
+        # 4. Alumnos inscritos con sus datos de usuario en una sola query
+        enrollments = list(
+            SubjectEnrollment.objects.filter(subject=subject)
+            .select_related('student__user')
+            .order_by('student__user__last_name', 'student__user__first_name', 'student_id')
+        )
+
+        # 5. Todos los intentos de la matriz en una sola query (sin N+1)
+        exam_ids = [exam.id for exam in exams]
+        student_ids = [enr.student_id for enr in enrollments]
+        attempts_map = {}
+        if exam_ids and student_ids:
+            attempts = ExamAttempt.objects.filter(
+                exam_id__in=exam_ids,
+                student_id__in=student_ids,
+            ).only('student_id', 'exam_id', 'status', 'score')
+            attempts_map = {(a.student_id, a.exam_id): a for a in attempts}
+
+        exams_payload = [
+            {
+                "id": exam.id,
+                "title": exam.title,
+                "start_date": exam.start_date.isoformat() if exam.start_date else None,
+                "end_date": exam.end_date.isoformat() if exam.end_date else None,
+                "total_score": float(exam.total_score or 0),
+                "status": exam.current_status,
+            }
+            for exam in exams
+        ]
+
+        students_payload = []
+        for enr in enrollments:
+            student = enr.student
+            u = student.user
+            results = {}
+
+            for exam in exams:
+                attempt = attempts_map.get((student.id, exam.id))
+                if not attempt:
+                    cell = {"score": 0, "status": "not_submitted"}
+                elif attempt.status in (ExamAttempt.AttemptStatus.ANNULLED_BY_FRAUD, 'annulled'):
+                    cell = {"score": 0, "status": "fraud"}
+                elif attempt.status == ExamAttempt.AttemptStatus.COMPLETED:
+                    cell = {"score": float(attempt.score or 0), "status": "completed"}
+                elif attempt.status == ExamAttempt.AttemptStatus.NEEDS_GRADING:
+                    cell = {"score": float(attempt.score or 0), "status": "needs_grading"}
+                elif attempt.status == ExamAttempt.AttemptStatus.IN_PROGRESS:
+                    if exam.end_date is None or now <= exam.end_date:
+                        cell = {"score": 0, "status": "in_progress"}
+                    else:
+                        cell = {"score": 0, "status": "not_submitted"}
+                else:
+                    cell = {"score": 0, "status": "not_submitted"}
+
+                results[str(exam.id)] = cell
+
+            students_payload.append(
+                {
+                    "student_id": student.id,
+                    "full_name": f"{u.first_name} {u.last_name}".strip() or u.username,
+                    "enrollment_id": student.id_student,
+                    "email": u.email,
+                    "results": results,
+                }
+            )
+
+        return Response(
+            {
+                "subject_id": subject.id,
+                "subject_name": subject.name,
+                "exams": exams_payload,
+                "students": students_payload,
+            },
+            status=status.HTTP_200_OK,
+        )
